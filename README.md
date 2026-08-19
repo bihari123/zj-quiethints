@@ -10,11 +10,18 @@ Based on Zellij **v0.44.3**.
 
 Versus the upstream `status-bar` plugin:
 
-1. A `hidden` flag (default **true**) — when hidden, the bar renders blank.
+1. A `hidden` flag (default **true**) — when hidden, the bar shows only a faint
+   reminder label (see below) instead of the shortcut hints.
 2. A `pipe()` handler: a `toggle_hints` pipe message flips `hidden`.
 3. A one-time `request_permission(ReadApplicationState)` in `load()` (a
    file-loaded plugin isn't implicitly trusted like a built-in).
-4. Optional config: `start_hidden "false"` to start with hints visible.
+
+### Config (set in the layout's `plugin { … }` block)
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `start_hidden` | `true` | Start with the shortcut hints hidden. Set `"false"` to start shown. |
+| `hint_label` | `Alt+h` | Faint reminder shown while hidden, so the toggle stays discoverable. Set to `""` for a fully blank bar. Change this if you bind the toggle to a different key. |
 
 ## Build
 

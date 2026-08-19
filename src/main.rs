@@ -42,9 +42,12 @@ struct State {
     classic_ui: bool,
     base_mode_is_locked: bool,
     cached_keybinds: KeybindsVec,
-    // zj-quiethints: when true, the bar renders blank. Toggled via a `toggle_hints`
-    // pipe message (see `pipe`). Defaults to hidden (see `load`).
+    // zj-quiethints: when true, the bar renders just a faint reminder label. Toggled
+    // via a `toggle_hints` pipe message (see `pipe`). Defaults to hidden (see `load`).
     hidden: bool,
+    // zj-quiethints: faint reminder shown while hidden (e.g. "Alt+h"). Set via the
+    // `hint_label` plugin config; empty string renders a fully blank bar.
+    hint_label: String,
 }
 
 register_plugin!(State);
@@ -208,6 +211,12 @@ impl ZellijPlugin for State {
             .get("start_hidden")
             .map(|c| c == "true")
             .unwrap_or(true);
+        // Reminder label shown while hidden. Defaults to "Alt+h"; set to "" to
+        // render a fully blank bar instead.
+        self.hint_label = configuration
+            .get("hint_label")
+            .cloned()
+            .unwrap_or_else(|| "Alt+h".to_string());
         // Loaded from a file (not a trusted built-in), so request the permission
         // needed to read mode/tab state for rendering. Granted once, then remembered.
         request_permission(&[PermissionType::ReadApplicationState]);
@@ -293,14 +302,25 @@ impl ZellijPlugin for State {
     }
 
     fn render(&mut self, rows: usize, cols: usize) {
-        // zj-quiethints: when hidden, clear each row to the terminal's default
-        // background and render nothing else.
+        // zj-quiethints: when hidden, render a faint right-aligned reminder label
+        // (e.g. "Alt+h") on the bottom row so the toggle stays discoverable. Upper
+        // rows (classic 2-line UI) are cleared. An empty label renders fully blank.
         if self.hidden {
+            let hint = self.hint_label.trim();
             for i in 0..rows {
-                if i + 1 < rows {
-                    println!("\u{1b}[m\u{1b}[0K");
-                } else {
+                let is_last = i + 1 == rows;
+                if is_last && !hint.is_empty() {
+                    // 1 col of right margin; dim (\u{1b}[2m) on the default background.
+                    let pad = cols.saturating_sub(hint.chars().count() + 1);
+                    print!(
+                        "\u{1b}[m{}\u{1b}[2m{} \u{1b}[m\u{1b}[0K",
+                        " ".repeat(pad),
+                        hint
+                    );
+                } else if is_last {
                     print!("\u{1b}[m\u{1b}[0K");
+                } else {
+                    println!("\u{1b}[m\u{1b}[0K");
                 }
             }
             return;
