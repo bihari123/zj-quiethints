@@ -1,0 +1,26 @@
+# Package name is intentionally "status-bar" so the compiled artifact is
+# `status-bar.wasm`, matching the default plugin name Zellij expects.
+[package]
+name = "status-bar"
+version = "0.1.0"
+authors = ["bihari123"]
+edition = "2021"
+license = "MIT"
+description = "A fork of Zellij's status-bar plugin whose keyboard-shortcut hints are hidden by default and toggled with a keybind."
+repository = "https://github.com/bihari123/zj-quiethints"
+
+[dependencies]
+colored = "2"
+ansi_term = "0.12"
+lazy_static = "1.4.0"
+rand = "0.8.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "1.0.30"
+unicode-width = "0.1.8"
+zellij-tile = "0.44.3"
+zellij-tile-utils = "0.44.3"
+
+[profile.release]
+opt-level = "s"
+lto = true
