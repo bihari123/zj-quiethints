@@ -216,7 +216,7 @@ impl ZellijPlugin for State {
         self.hint_label = configuration
             .get("hint_label")
             .cloned()
-            .unwrap_or_else(|| "Alt+h".to_string());
+            .unwrap_or_else(|| "click for keys".to_string());
         // Loaded from a file (not a trusted built-in), so request the permission
         // needed to read mode/tab state for rendering. Granted once, then remembered.
         request_permission(&[PermissionType::ReadApplicationState]);
@@ -229,6 +229,9 @@ impl ZellijPlugin for State {
             EventType::InputReceived,
             EventType::SystemClipboardFailure,
             EventType::InitialKeybinds,
+            // zj-quiethints: needed so a click on the bar can toggle the hints
+            // without any keybinding (see the Mouse arm in `update`).
+            EventType::Mouse,
         ]);
     }
 
@@ -285,6 +288,12 @@ impl ZellijPlugin for State {
                 }
                 self.text_copy_destination = None;
                 self.display_system_clipboard_failure = false;
+            },
+            // zj-quiethints: a left-click anywhere on the bar toggles the hints.
+            // This makes the feature fully self-contained (no keybinding required).
+            Event::Mouse(Mouse::LeftClick(..)) => {
+                self.hidden = !self.hidden;
+                should_render = true;
             },
             _ => {},
         };

@@ -2,7 +2,12 @@
 
 A fork of [Zellij](https://github.com/zellij-org/zellij)'s built-in `status-bar`
 plugin. It behaves exactly like the default status bar, except the keyboard
-**shortcut hints are hidden by default** and toggled on/off with a keybinding.
+**shortcut hints are hidden by default** — the bar shows only a faint reminder,
+and you **click the bar to toggle** the hints on/off.
+
+No keybinding or `config.kdl` change is required: the toggle is handled entirely
+inside the plugin via a mouse click. (A `toggle_hints` pipe message is also
+supported if you *do* want to drive it from a keybinding — see below.)
 
 Based on Zellij **v0.44.3**.
 
@@ -11,9 +16,11 @@ Based on Zellij **v0.44.3**.
 Versus the upstream `status-bar` plugin:
 
 1. A `hidden` flag (default **true**) — when hidden, the bar shows only a faint
-   reminder label (see below) instead of the shortcut hints.
-2. A `pipe()` handler: a `toggle_hints` pipe message flips `hidden`.
-3. A one-time `request_permission(ReadApplicationState)` in `load()` (a
+   reminder label instead of the shortcut hints.
+2. A **left-click** on the bar toggles `hidden` (subscribes to `Mouse` events).
+3. A `pipe()` handler: a `toggle_hints` pipe message also flips `hidden`
+   (optional, for driving it from a keybinding via `MessagePlugin`).
+4. A one-time `request_permission(ReadApplicationState)` in `load()` (a
    file-loaded plugin isn't implicitly trusted like a built-in).
 
 ### Config (set in the layout's `plugin { … }` block)
@@ -21,7 +28,7 @@ Versus the upstream `status-bar` plugin:
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `start_hidden` | `true` | Start with the shortcut hints hidden. Set `"false"` to start shown. |
-| `hint_label` | `Alt+h` | Faint reminder shown while hidden, so the toggle stays discoverable. Set to `""` for a fully blank bar. Change this if you bind the toggle to a different key. |
+| `hint_label` | `click for keys` | Faint reminder shown while hidden, so the toggle stays discoverable. Set to `""` for a fully blank bar. |
 
 ## Build
 
@@ -44,28 +51,34 @@ Requires a Rust toolchain and the `wasm32-wasip1` target.
            plugin location="tab-bar"
        }
        pane
-       pane size=2 borderless=true {
-           plugin location="file:~/.config/zellij/plugins/status-bar.wasm"
-       }
-   }
-   ```
-
-3. Add a keybind to toggle the hints (this example uses `Alt+h`) in
-   `~/.config/zellij/config.kdl`, inside a `keybinds` block:
-
-   ```kdl
-   shared_except "locked" {
-       bind "Alt h" {
-           MessagePlugin "file:~/.config/zellij/plugins/status-bar.wasm" {
-               name "toggle_hints"
+       pane size=1 borderless=true {
+           plugin location="file:~/.config/zellij/plugins/status-bar.wasm" {
+               hint_label "click for keys"
            }
        }
    }
    ```
 
-Start a **new** session. The bottom bar starts blank; press your toggle key to
-show the shortcut hints, press again to hide. On first load Zellij asks to grant
-the plugin permission — press `y` once.
+Start a **new** session. The bottom bar shows a faint reminder; **click it** to
+reveal the shortcut hints, click again to hide. On first load Zellij asks to
+grant the plugin permission — press `y` once. Mouse mode must be enabled
+(it is by default).
+
+### Optional: drive it from a keybinding instead of the mouse
+
+If you prefer a key, add a **broadcast** `MessagePlugin` bind in `config.kdl`
+(broadcast — no plugin location — so it pipes to the running bar instead of
+launching a new pane):
+
+```kdl
+shared_except "locked" {
+    bind "Alt h" {
+        MessagePlugin {
+            name "toggle_hints"
+        }
+    }
+}
+```
 
 ## Version compatibility
 
