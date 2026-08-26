@@ -21,6 +21,12 @@ unicode-width = "0.1.8"
 zellij-tile = "0.44.3"
 zellij-tile-utils = "0.44.3"
 
+# The forked tests (second_line.rs, first_line.rs) use regex to strip ANSI when
+# asserting rendered output. Upstream declares this; it was lost in the fork, so
+# `cargo test` could not compile until it was restored.
+[dev-dependencies]
+regex = "1"
+
 [profile.release]
 opt-level = "s"
 lto = true

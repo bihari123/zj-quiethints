@@ -3,6 +3,7 @@ use ansi_term::{
     Color::{Fixed, RGB},
     Style,
 };
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use zellij_tile::prelude::actions::Action;
 use zellij_tile::prelude::*;
@@ -17,7 +18,7 @@ use unicode_width::UnicodeWidthStr;
 pub fn one_line_ui(
     help: &ModeInfo,
     tab_info: Option<&TabInfo>,
-    mut max_len: usize,
+    max_len: usize,
     separator: &str,
     base_mode_is_locked: bool,
     text_copied_to_clipboard_destination: Option<CopyDestination>,
@@ -29,22 +30,77 @@ pub fn one_line_ui(
     if clipboard_failure {
         return system_clipboard_error(&help.style.colors);
     }
+    // zj-quiethints: walk the density ladder and use the first level that fits.
+    // Full is the original ribbon look, so a wide terminal renders exactly as
+    // before; narrower ones step down through compact styles rather than losing
+    // whole sections. Minimal always fits because it sheds, so the loop is
+    // guaranteed to produce something.
+    let mut best: Option<LinePart> = None;
+    for density in Density::ladder() {
+        let candidate = render_at_density(
+            help,
+            tab_info,
+            max_len,
+            separator,
+            base_mode_is_locked,
+            density,
+        );
+        let fits = candidate.len <= max_len;
+        let is_last = density == Density::Minimal;
+        if fits || is_last {
+            best = Some(candidate);
+            break;
+        }
+    }
+    best.unwrap_or_default()
+}
+
+// zj-quiethints: compose the whole line at one density.
+fn render_at_density(
+    help: &ModeInfo,
+    tab_info: Option<&TabInfo>,
+    max_len: usize,
+    separator: &str,
+    base_mode_is_locked: bool,
+    density: Density,
+) -> LinePart {
     let mut line_part_to_render = LinePart::default();
-    let mut append = |line_part: &LinePart, max_len: &mut usize| {
+    let mut remaining = max_len;
+    // At the last density level this is the final word on width, so a section
+    // that still does not fit is dropped rather than allowed to overflow — an
+    // over-long line wraps and corrupts the row below it. Above Minimal we let
+    // it overflow, because the caller will simply try a denser level.
+    let must_fit = density.may_shed();
+    let mut append = |line_part: &LinePart, remaining: &mut usize| {
+        if must_fit && line_part.len > *remaining {
+            return;
+        }
         line_part_to_render.append(line_part);
-        *max_len = max_len.saturating_sub(line_part.len);
+        *remaining = remaining.saturating_sub(line_part.len);
     };
 
-    render_mode_key_indicators(help, max_len, separator, base_mode_is_locked)
-        .map(|mode_key_indicators| append(&mode_key_indicators, &mut max_len))
-        .and_then(|_| match help.mode {
-            InputMode::Normal | InputMode::Locked => render_secondary_info(help, tab_info, max_len)
-                .map(|secondary_info| append(&secondary_info, &mut max_len)),
-            _ => add_keygroup_separator(help, max_len)
-                .map(|key_group_separator| append(&key_group_separator, &mut max_len))
-                .and_then(|_| keybinds(help, max_len))
-                .map(|keybinds| append(&keybinds, &mut max_len)),
-        });
+    if let Some(mode_key_indicators) =
+        render_mode_key_indicators(help, remaining, separator, base_mode_is_locked, density)
+    {
+        append(&mode_key_indicators, &mut remaining);
+    }
+    match help.mode {
+        InputMode::Normal | InputMode::Locked => {
+            if let Some(secondary_info) =
+                render_secondary_info(help, tab_info, remaining, density)
+            {
+                append(&secondary_info, &mut remaining);
+            }
+        },
+        _ => {
+            if let Some(sep) = add_keygroup_separator(help, remaining) {
+                append(&sep, &mut remaining);
+            }
+            if let Some(kb) = keybinds(help, remaining) {
+                append(&kb, &mut remaining);
+            }
+        },
+    }
     line_part_to_render
 }
 
@@ -496,9 +552,10 @@ fn base_mode_normal_mode_indicators(help: &ModeInfo) -> HashMap<InputMode, Vec<K
 
 fn render_mode_key_indicators(
     help: &ModeInfo,
-    max_len: usize,
+    budget: usize,
     separator: &str,
     base_mode_is_locked: bool,
+    density: Density,
 ) -> Option<LinePart> {
     let mut line_part_to_render = LinePart::default();
     let supports_arrow_fonts = !help.capabilities.arrow_fonts;
@@ -529,165 +586,107 @@ fn render_mode_key_indicators(
                     &mut line_part_to_render,
                     separator,
                 );
-
-                let full_shortcut_list =
-                    full_inline_keys_modes_shortcut_list(&keys_without_common_modifiers, help);
-
-                if line_part_to_render.len + full_shortcut_list.len <= max_len {
-                    line_part_to_render.append(&full_shortcut_list);
-                } else {
-                    let shortened_shortcut_list = shortened_inline_keys_modes_shortcut_list(
-                        &keys_without_common_modifiers,
-                        help,
-                    );
-                    if line_part_to_render.len + shortened_shortcut_list.len <= max_len {
-                        line_part_to_render.append(&shortened_shortcut_list);
-                    }
-                }
+                let list = mode_indicators_at_density(
+                    &keys_without_common_modifiers,
+                    help,
+                    density,
+                    budget.saturating_sub(line_part_to_render.len),
+                );
+                line_part_to_render.append(&list);
             }
         },
         None => {
             if let Some(default_keys) = default_keys.get(&help.mode) {
-                let full_shortcut_list = full_modes_shortcut_list(&default_keys, help);
-                if line_part_to_render.len + full_shortcut_list.len <= max_len {
-                    line_part_to_render.append(&full_shortcut_list);
-                } else {
-                    let shortened_shortcut_list =
-                        shortened_modes_shortcut_list(&default_keys, help);
-                    if line_part_to_render.len + shortened_shortcut_list.len <= max_len {
-                        line_part_to_render.append(&shortened_shortcut_list);
-                    }
-                }
+                let list = mode_indicators_at_density(
+                    default_keys,
+                    help,
+                    density,
+                    budget.saturating_sub(line_part_to_render.len),
+                );
+                line_part_to_render.append(&list);
             }
         },
     }
-    if line_part_to_render.len <= max_len {
-        Some(line_part_to_render)
-    } else {
-        None
-    }
+    // zj-quiethints: no cliff. The original returned None whenever the strip did
+    // not fit, and because one_line_ui chains this with .map(..).and_then(..),
+    // that blanked the ENTIRE bar rather than just this section. Density
+    // selection in one_line_ui is what keeps us within budget now; this only
+    // reports the width it used.
+    Some(line_part_to_render)
 }
 
-fn full_inline_keys_modes_shortcut_list(
-    keys_without_common_modifiers: &Vec<KeyShortcut>,
+// zj-quiethints: build the mode strip at a given density. Replaces the old
+// full_/shortened_ pair, which hard-coded a two-step fallback.
+fn mode_indicators_at_density(
+    keys: &Vec<KeyShortcut>,
     help: &ModeInfo,
+    density: Density,
+    budget: usize,
 ) -> LinePart {
-    let mut full_shortcut_list = LinePart::default();
-    for key in keys_without_common_modifiers {
+    let mut list = LinePart::default();
+    for key in keys {
+        // At Minimal the strip sheds from the tail like the secondary row does.
+        // Without this a very narrow terminal blows the budget no matter which
+        // density is chosen, because the strip alone is wider than the screen.
+        if density.may_shed() && list.len >= budget {
+            break;
+        }
         let is_selected = key.is_selected();
-        let shortcut = add_shortcut_with_inline_key(
-            help,
-            &key.full_text(),
-            key.key
-                .as_ref()
-                .map(|k| vec![k.clone()])
-                .unwrap_or_else(|| vec![]),
-            is_selected,
-        );
-        full_shortcut_list.append(&shortcut);
+        let keyvec = key
+            .key
+            .as_ref()
+            .map(|k| vec![k.clone()])
+            .unwrap_or_else(|| vec![]);
+        let shortcut = if density.mode_strip_keys_only() {
+            add_shortcut_key_only_compact(&keyvec, is_selected)
+        } else if density.uses_ribbons() {
+            add_shortcut_with_inline_key(help, &key.full_text(), keyvec, is_selected)
+        } else if density.short_labels() {
+            // KeyShortcut::short_text gives "Pa"/"Ta"/"Re" — two chars instead of
+            // PANE/TAB/RESIZE, still readable next to the mnemonic key.
+            add_shortcut_compact(&key.short_text(), &keyvec, is_selected)
+        } else {
+            add_shortcut_compact(&key.full_text(), &keyvec, is_selected)
+        };
+        if density.may_shed() && list.len + shortcut.len > budget {
+            break;
+        }
+        list.append(&shortcut);
     }
-    full_shortcut_list
-}
-
-fn shortened_inline_keys_modes_shortcut_list(
-    keys_without_common_modifiers: &Vec<KeyShortcut>,
-    help: &ModeInfo,
-) -> LinePart {
-    let mut shortened_shortcut_list = LinePart::default();
-    for key in keys_without_common_modifiers {
-        let is_selected = key.is_selected();
-        let shortcut = add_shortcut_with_key_only(
-            help,
-            key.key
-                .as_ref()
-                .map(|k| vec![k.clone()])
-                .unwrap_or_else(|| vec![]),
-            is_selected,
-        );
-        shortened_shortcut_list.append(&shortcut);
-    }
-    shortened_shortcut_list
-}
-
-fn full_modes_shortcut_list(default_keys: &Vec<KeyShortcut>, help: &ModeInfo) -> LinePart {
-    let mut full_shortcut_list = LinePart::default();
-    for key in default_keys {
-        let is_selected = key.is_selected();
-        full_shortcut_list.append(&add_shortcut(
-            help,
-            &key.full_text(),
-            &key.key
-                .as_ref()
-                .map(|k| vec![k.clone()])
-                .unwrap_or_else(|| vec![]),
-            is_selected,
-            Some(3),
-        ));
-    }
-    full_shortcut_list
-}
-
-fn shortened_modes_shortcut_list(default_keys: &Vec<KeyShortcut>, help: &ModeInfo) -> LinePart {
-    let mut shortened_shortcut_list = LinePart::default();
-    for key in default_keys {
-        let is_selected = key.is_selected();
-        shortened_shortcut_list.append(&add_shortcut(
-            help,
-            &key.short_text(),
-            &key.key
-                .as_ref()
-                .map(|k| vec![k.clone()])
-                .unwrap_or_else(|| vec![]),
-            is_selected,
-            Some(3),
-        ));
-    }
-    shortened_shortcut_list
+    list
 }
 
 fn common_modifiers_in_all_modes(
     key_shortcuts: &HashMap<InputMode, Vec<KeyShortcut>>,
 ) -> Option<Vec<KeyModifier>> {
-    let Some(mut common_modifiers) = key_shortcuts.iter().next().and_then(|k| {
-        k.1.iter()
-            .next()
-            .and_then(|k| k.get_key().map(|k| k.key_modifiers.clone()))
-    }) else {
-        return None;
-    };
-    for (_mode, key_shortcuts) in key_shortcuts {
-        if key_shortcuts.is_empty() {
-            return None;
-        }
-        let Some(mut common_modifiers_for_mode) = key_shortcuts
-            .iter()
-            .next()
-            .unwrap()
-            .get_key()
-            .map(|k| k.key_modifiers.clone())
-        else {
-            return None;
-        };
-        for key in key_shortcuts {
-            let Some(key) = key.get_key() else {
-                return None;
+    // zj-quiethints: skip unbound entries instead of bailing out.
+    //
+    // The original returned None the moment ANY shortcut in ANY mode had no key
+    // bound. That disabled modifier factoring for the whole bar, so every key
+    // rendered as " Ctrl g" (7 cols) rather than a single "Ctrl + " prefix plus
+    // " g" (2 cols) each — about 28 wasted columns on a 7-entry strip.
+    //
+    // It was easy to trigger: the Normal strip lists a Quit shortcut, so simply
+    // not binding Quit (e.g. moving it into session mode) silently made the
+    // entire bar far wider than it needed to be.
+    let mut common: Option<BTreeSet<KeyModifier>> = None;
+    for (_mode, shortcuts) in key_shortcuts {
+        for shortcut in shortcuts {
+            let Some(key) = shortcut.get_key() else {
+                continue;
             };
-            common_modifiers_for_mode = common_modifiers_for_mode
-                .intersection(&key.key_modifiers)
-                .cloned()
-                .collect();
+            common = Some(match common {
+                None => key.key_modifiers.clone(),
+                Some(acc) => acc.intersection(&key.key_modifiers).cloned().collect(),
+            });
         }
-        common_modifiers = common_modifiers
-            .intersection(&common_modifiers_for_mode)
-            .cloned()
-            .collect();
     }
-    if common_modifiers.is_empty() {
+    let common = common?;
+    if common.is_empty() {
         return None;
     }
-    Some(common_modifiers.into_iter().collect())
+    Some(common.into_iter().collect())
 }
-
 fn render_common_modifiers(
     palette: &ColoredElements,
     mode_info: &ModeInfo,
@@ -730,11 +729,12 @@ fn render_secondary_info(
     help: &ModeInfo,
     tab_info: Option<&TabInfo>,
     max_len: usize,
+    density: Density,
 ) -> Option<LinePart> {
     let mut secondary_info = LinePart::default();
     let supports_arrow_fonts = !help.capabilities.arrow_fonts;
     let colored_elements = color_elements(help.style.colors, !supports_arrow_fonts);
-    let secondary_keybinds = secondary_keybinds(&help, tab_info, max_len);
+    let secondary_keybinds = secondary_keybinds(&help, tab_info, max_len, density);
     secondary_info.append(&secondary_keybinds);
     let remaining_space = max_len.saturating_sub(secondary_info.len).saturating_sub(1); // 1 for the end padding of the line
     let mut padding = String::new();
@@ -745,11 +745,10 @@ fn render_secondary_info(
     }
     secondary_info.part = format!("{}{}", padding, secondary_info.part);
     secondary_info.len += padding_len;
-    if secondary_info.len <= max_len {
-        Some(secondary_info)
-    } else {
-        None
-    }
+    // zj-quiethints: no cliff — at Minimal density secondary_keybinds() has
+    // already shed items to fit, so returning None here would throw away a line
+    // that is known to be within budget.
+    Some(secondary_info)
 }
 
 fn should_show_focus_and_resize_shortcuts(tab_info: Option<&TabInfo>) -> bool {
@@ -764,7 +763,12 @@ fn should_show_focus_and_resize_shortcuts(tab_info: Option<&TabInfo>) -> bool {
     }
 }
 
-fn secondary_keybinds(help: &ModeInfo, tab_info: Option<&TabInfo>, max_len: usize) -> LinePart {
+fn secondary_keybinds(
+    help: &ModeInfo,
+    tab_info: Option<&TabInfo>,
+    max_len: usize,
+    density: Density,
+) -> LinePart {
     let mut secondary_info = LinePart::default();
     let binds = &help.get_mode_keybinds();
     let should_show_focus_and_resize_shortcuts = should_show_focus_and_resize_shortcuts(tab_info);
@@ -899,60 +903,41 @@ fn secondary_keybinds(help: &ModeInfo, tab_info: Option<&TabInfo>, max_len: usiz
     // more than one), in which case nothing is rendered for it.
     let pomodoro_key_to_display = sole_keybind_pipe_key(binds);
 
+    // zj-quiethints: one ordered list, rendered once. The original had two large
+    // near-duplicate branches (common-modifier vs not) each hard-coding the item
+    // order inline, which made both priority ordering and shedding impossible.
+    //
+    // ORDER IS PRIORITY: at Minimal density items are dropped from the tail, so
+    // whatever matters least belongs last.
+    let mut items: Vec<(&str, &str, Vec<KeyWithModifier>, bool)> = vec![
+        ("New Pane", "New", new_pane_key_to_display.clone(), false),
+    ];
+    if should_show_focus_and_resize_shortcuts {
+        items.push(("Change Focus", "Focus", move_focus_shortcuts.clone(), false));
+    }
+    items.push((
+        "Floating",
+        "Float",
+        toggle_floating_key_to_display.clone(),
+        are_floating_panes_visible,
+    ));
+    items.push(("Pomodoro", "Pomo", pomodoro_key_to_display.clone(), false));
+    if should_show_focus_and_resize_shortcuts {
+        items.push(("Resize", "Size", resize_shortcuts.clone(), false));
+    }
+
     let common_modifiers = get_common_modifiers(
-        [
-            new_pane_key_to_display.clone(),
-            move_focus_shortcuts.clone(),
-            resize_shortcuts.clone(),
-            toggle_floating_key_to_display.clone(),
-            pomodoro_key_to_display.clone(),
-        ]
-        .iter()
-        .flatten()
-        .collect(),
+        items
+            .iter()
+            .map(|(_, _, keys, _)| keys)
+            .flatten()
+            .collect(),
     );
     let no_common_modifier = common_modifiers.is_empty();
 
-    if no_common_modifier {
-        secondary_info.append(&add_shortcut(
-            help,
-            "New Pane",
-            &new_pane_key_to_display,
-            false,
-            Some(0),
-        ));
-        if should_show_focus_and_resize_shortcuts {
-            secondary_info.append(&add_shortcut(
-                help,
-                "Change Focus",
-                &move_focus_shortcuts,
-                false,
-                Some(0),
-            ));
-            secondary_info.append(&add_shortcut(
-                help,
-                "Resize",
-                &resize_shortcuts,
-                false,
-                Some(0),
-            ));
-        }
-        secondary_info.append(&add_shortcut(
-            help,
-            "Floating",
-            &toggle_floating_key_to_display,
-            are_floating_panes_visible,
-            Some(0),
-        ));
-        secondary_info.append(&add_shortcut(
-            help,
-            "Pomodoro",
-            &pomodoro_key_to_display,
-            false,
-            Some(0),
-        ));
-    } else {
-        let modifier_str = text_as_line_part_with_emphasis(
+    if !no_common_modifier {
+        // Factor the shared "Alt + " out to the front, once.
+        secondary_info.append(&text_as_line_part_with_emphasis(
             format!(
                 "{} + ",
                 common_modifiers
@@ -962,171 +947,40 @@ fn secondary_keybinds(help: &ModeInfo, tab_info: Option<&TabInfo>, max_len: usiz
                     .join("-")
             ),
             0,
-        );
-        secondary_info.append(&modifier_str);
-        let new_pane_key_to_display: Vec<KeyWithModifier> = new_pane_key_to_display
-            .iter()
-            .map(|k| k.strip_common_modifiers(&common_modifiers))
-            .collect();
-        let move_focus_shortcuts: Vec<KeyWithModifier> = move_focus_shortcuts
-            .iter()
-            .map(|k| k.strip_common_modifiers(&common_modifiers))
-            .collect();
-        let resize_shortcuts: Vec<KeyWithModifier> = resize_shortcuts
-            .iter()
-            .map(|k| k.strip_common_modifiers(&common_modifiers))
-            .collect();
-        let toggle_floating_key_to_display: Vec<KeyWithModifier> = toggle_floating_key_to_display
-            .iter()
-            .map(|k| k.strip_common_modifiers(&common_modifiers))
-            .collect();
-        let pomodoro_key_to_display: Vec<KeyWithModifier> = pomodoro_key_to_display
-            .iter()
-            .map(|k| k.strip_common_modifiers(&common_modifiers))
-            .collect();
-        secondary_info.append(&add_shortcut_with_inline_key(
-            help,
-            "New Pane",
-            new_pane_key_to_display,
-            false,
-        ));
-        if should_show_focus_and_resize_shortcuts {
-            secondary_info.append(&add_shortcut_with_inline_key(
-                help,
-                "Change Focus",
-                move_focus_shortcuts,
-                false,
-            ));
-            secondary_info.append(&add_shortcut_with_inline_key(
-                help,
-                "Resize",
-                resize_shortcuts,
-                false,
-            ));
-        }
-        secondary_info.append(&add_shortcut_with_inline_key(
-            help,
-            "Floating",
-            toggle_floating_key_to_display,
-            are_floating_panes_visible,
-        ));
-        secondary_info.append(&add_shortcut_with_inline_key(
-            help,
-            "Pomodoro",
-            pomodoro_key_to_display,
-            false,
         ));
     }
 
-    if secondary_info.len <= max_len {
-        secondary_info
-    } else {
-        let mut short_line = LinePart::default();
-        if no_common_modifier {
-            short_line.append(&add_shortcut(
-                help,
-                "New",
-                &new_pane_key_to_display,
-                false,
-                Some(0),
-            ));
-            if should_show_focus_and_resize_shortcuts {
-                short_line.append(&add_shortcut(
-                    help,
-                    "Focus",
-                    &move_focus_shortcuts,
-                    false,
-                    Some(0),
-                ));
-                short_line.append(&add_shortcut(
-                    help,
-                    "Resize",
-                    &resize_shortcuts,
-                    false,
-                    Some(0),
-                ));
-            }
-            short_line.append(&add_shortcut(
-                help,
-                "Floating",
-                &toggle_floating_key_to_display,
-                are_floating_panes_visible,
-                Some(0),
-            ));
+    for (long, short, keys, selected) in items.into_iter() {
+        let keys: Vec<KeyWithModifier> = if no_common_modifier {
+            keys
         } else {
-            let modifier_str = text_as_line_part_with_emphasis(
-                format!(
-                    "{} + ",
-                    common_modifiers
-                        .iter()
-                        .map(|m| m.to_string())
-                        .collect::<Vec<_>>()
-                        .join("-")
-                ),
+            keys.iter()
+                .map(|k| k.strip_common_modifiers(&common_modifiers))
+                .collect()
+        };
+        let label = if density.short_labels() { short } else { long };
+        let shortcut = if density.uses_ribbons() {
+            if no_common_modifier {
+                add_shortcut(help, label, &keys, selected, Some(0))
+            } else {
+                add_shortcut_with_inline_key(help, label, keys, selected)
+            }
+        } else {
+            add_shortcut_compact(label, &keys, selected)
+        };
+        // Shed from the tail rather than letting the caller drop the whole row.
+        if density.may_shed()
+            && secondary_info.len + shortcut.len + MORE_MSG.chars().count() > max_len
+        {
+            secondary_info.append(&text_as_line_part_with_emphasis(
+                MORE_MSG.to_owned(),
                 0,
-            );
-            short_line.append(&modifier_str);
-            let new_pane_key_to_display: Vec<KeyWithModifier> = new_pane_key_to_display
-                .iter()
-                .map(|k| k.strip_common_modifiers(&common_modifiers))
-                .collect();
-            let move_focus_shortcuts: Vec<KeyWithModifier> = move_focus_shortcuts
-                .iter()
-                .map(|k| k.strip_common_modifiers(&common_modifiers))
-                .collect();
-            let resize_shortcuts: Vec<KeyWithModifier> = resize_shortcuts
-                .iter()
-                .map(|k| k.strip_common_modifiers(&common_modifiers))
-                .collect();
-            let toggle_floating_key_to_display: Vec<KeyWithModifier> =
-                toggle_floating_key_to_display
-                    .iter()
-                    .map(|k| k.strip_common_modifiers(&common_modifiers))
-                    .collect();
-            short_line.append(&add_shortcut_with_inline_key(
-                help,
-                "New",
-                new_pane_key_to_display,
-                false,
             ));
-            if should_show_focus_and_resize_shortcuts {
-                short_line.append(&add_shortcut_with_inline_key(
-                    help,
-                    "Focus",
-                    move_focus_shortcuts,
-                    false,
-                ));
-                short_line.append(&add_shortcut_with_inline_key(
-                    help,
-                    "Resize",
-                    resize_shortcuts,
-                    false,
-                ));
-            }
-            short_line.append(&add_shortcut_with_inline_key(
-                help,
-                "Floating",
-                toggle_floating_key_to_display,
-                are_floating_panes_visible,
-            ));
+            break;
         }
-        if short_line.len <= max_len {
-            short_line
-        } else if max_len >= 3 {
-            let part = serialize_text(
-                &Text::new(format!("{:>width$}", "...", width = max_len))
-                    .color_range(0, ..)
-                    .opaque(),
-            );
-            let len = max_len;
-            LinePart { part, len }
-        } else {
-            LinePart {
-                part: "".to_owned(),
-                len: 0,
-            }
-        }
+        secondary_info.append(&shortcut);
     }
+    secondary_info
 }
 
 fn text_as_line_part_with_emphasis(text: String, emphases_index: usize) -> LinePart {
@@ -1239,41 +1093,95 @@ fn add_shortcut_with_inline_key(
     ret
 }
 
-fn add_shortcut_with_key_only(
-    help: &ModeInfo,
-    key: Vec<KeyWithModifier>,
-    is_selected: bool,
-) -> LinePart {
-    let mut ret = LinePart::default();
-    if key.is_empty() {
-        return ret;
+// zj-quiethints: ── compact renderers ──────────────────────────────────────
+//
+// The ribbon renderers charge a lot for decoration: add_shortcut_with_inline_key
+// costs `text + key + 7` and add_shortcut_with_key_only `key + 4`, all of it
+// arrow glyphs and ribbon padding. On a 12-item Normal-mode bar that is ~84
+// columns of chrome — wider than an 80-column terminal — which is why the hints
+// were being dropped entirely rather than merely looking cramped.
+//
+// These render the same information with a plain space separator and no ribbon:
+// `key + text + 2` and `key + 1`. The key still gets its colour range so it
+// stays visually distinct from the label.
+
+fn compact_key_string(keys: &[KeyWithModifier]) -> String {
+    keys.iter()
+        .map(|k| k.to_string())
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+/// ` <key> <label>` — costs key + label + 2.
+fn add_shortcut_compact(text: &str, keys: &[KeyWithModifier], is_selected: bool) -> LinePart {
+    if keys.is_empty() {
+        return LinePart::default();
     }
+    let key_string = compact_key_string(keys);
+    let content = format!(" {} {}", key_string, text);
+    let styled = Text::new(&content).color_range(0, 1..key_string.width() + 1);
+    let styled = if is_selected { styled.selected() } else { styled };
+    LinePart {
+        part: serialize_text(&styled),
+        len: content.width(),
+    }
+}
 
-    let key_string = format!(
-        "{}",
-        key.iter()
-            .map(|k| k.to_string())
-            .collect::<Vec<_>>()
-            .join("-")
-    );
+/// ` <key>` — costs key + 1. Used for the mode strip at narrow widths, where the
+/// keys are mnemonic (Ctrl p -> PANE) and the words are the redundant part.
+fn add_shortcut_key_only_compact(keys: &[KeyWithModifier], is_selected: bool) -> LinePart {
+    if keys.is_empty() {
+        return LinePart::default();
+    }
+    let key_string = compact_key_string(keys);
+    let content = format!(" {}", key_string);
+    let styled = Text::new(&content).color_range(0, ..);
+    let styled = if is_selected { styled.selected() } else { styled };
+    LinePart {
+        part: serialize_text(&styled),
+        len: content.width(),
+    }
+}
 
-    let ribbon = if is_selected {
-        serialize_ribbon(
-            &Text::new(format!("{}", key_string))
-                .color_range(0, ..)
-                .selected(),
-        )
-    } else {
-        serialize_ribbon(&Text::new(format!("{}", key_string)).color_range(0, ..))
-    };
-    ret.part = ribbon;
-    let supports_arrow_fonts = !help.capabilities.arrow_fonts;
-    ret.len += if supports_arrow_fonts {
-        key_string.width() + 4 // 4 => arrow fonts + padding
-    } else {
-        key_string.width() + 2 // 2 => padding
-    };
-    ret
+/// How densely to draw the bar. `one_line_ui` walks these in order and uses the
+/// first that fits, so L0 keeps the original ribbon appearance whenever the
+/// terminal is wide enough for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Density {
+    /// Ribbons, full labels — the original look.
+    Full,
+    /// Compact, full labels.
+    Compact,
+    /// Compact, short labels in the secondary row.
+    CompactShort,
+    /// Mode strip collapses to keys only; secondary row compact + short.
+    KeysOnly,
+    /// As KeysOnly, but the secondary row sheds items and marks with MORE_MSG.
+    Minimal,
+}
+
+impl Density {
+    fn ladder() -> [Density; 5] {
+        [
+            Density::Full,
+            Density::Compact,
+            Density::CompactShort,
+            Density::KeysOnly,
+            Density::Minimal,
+        ]
+    }
+    fn uses_ribbons(self) -> bool {
+        self == Density::Full
+    }
+    fn short_labels(self) -> bool {
+        !matches!(self, Density::Full | Density::Compact)
+    }
+    fn mode_strip_keys_only(self) -> bool {
+        matches!(self, Density::KeysOnly | Density::Minimal)
+    }
+    fn may_shed(self) -> bool {
+        self == Density::Minimal
+    }
 }
 
 fn add_keygroup_separator(help: &ModeInfo, max_len: usize) -> Option<LinePart> {
@@ -1828,3 +1736,199 @@ fn get_common_modifiers(mut keyvec: Vec<&KeyWithModifier>) -> Vec<KeyModifier> {
     }
     common_modifiers.into_iter().collect()
 }
+
+#[cfg(test)]
+/// zj-quiethints: width tests.
+///
+/// The bar's failure mode was arithmetic, not styling: sections were computed
+/// wider than the terminal and then dropped wholesale. These tests pin the
+/// arithmetic — the rendered line must never exceed the width it was given, at
+/// any terminal size — and pin the priority order that decides what survives.
+///
+/// They matter more than usual here because `zellij action dump-screen` cannot
+/// read plugin panes, so the rendered bar is not machine-inspectable at runtime.
+mod width_tests {
+    use super::*;
+
+    fn alt(c: char) -> KeyWithModifier {
+        KeyWithModifier::new(BareKey::Char(c)).with_alt_modifier()
+    }
+    fn ctrl(c: char) -> KeyWithModifier {
+        KeyWithModifier::new(BareKey::Char(c)).with_ctrl_modifier()
+    }
+
+    /// A ModeInfo close to the real config: Ctrl-prefixed mode switches and an
+    /// Alt-prefixed secondary row, including the pomodoro MessagePlugin bind.
+    fn mode_info(mode: InputMode) -> ModeInfo {
+        let normal = vec![
+            (ctrl('g'), vec![Action::SwitchToMode { input_mode: InputMode::Locked }]),
+            (ctrl('p'), vec![Action::SwitchToMode { input_mode: InputMode::Pane }]),
+            (ctrl('t'), vec![Action::SwitchToMode { input_mode: InputMode::Tab }]),
+            (ctrl('n'), vec![Action::SwitchToMode { input_mode: InputMode::Resize }]),
+            (ctrl('h'), vec![Action::SwitchToMode { input_mode: InputMode::Move }]),
+            (ctrl('s'), vec![Action::SwitchToMode { input_mode: InputMode::Scroll }]),
+            (ctrl('o'), vec![Action::SwitchToMode { input_mode: InputMode::Session }]),
+            (alt('n'), vec![Action::NewPane { direction: None, pane_name: None, start_suppressed: false }]),
+            (alt('f'), vec![Action::ToggleFloatingPanes]),
+            (alt('h'), vec![Action::MoveFocusOrTab { direction: Direction::Left }]),
+            (alt('l'), vec![Action::MoveFocusOrTab { direction: Direction::Right }]),
+            (alt('j'), vec![Action::MoveFocus { direction: Direction::Down }]),
+            (alt('k'), vec![Action::MoveFocus { direction: Direction::Up }]),
+            (alt('='), vec![Action::Resize { resize: Resize::Increase, direction: None }]),
+            (alt('-'), vec![Action::Resize { resize: Resize::Decrease, direction: None }]),
+            (alt('m'), vec![Action::KeybindPipe {
+                name: None, payload: None, args: None, plugin: None, plugin_id: None,
+                configuration: None, launch_new: false, skip_cache: false,
+                floating: None, in_place: None, cwd: None, pane_title: None,
+            }]),
+        ];
+        // Every mode gets the same binds, so common_modifiers_in_all_modes() can
+        // factor "Ctrl + " out to the front the way it does with the real config.
+        // With only some modes populated the lookups return None, no common
+        // modifier is found, and each key renders as a full " Ctrl g" (7 cols).
+        let all_modes = [
+            InputMode::Normal, InputMode::Locked, InputMode::Pane, InputMode::Tab,
+            InputMode::Resize, InputMode::Move, InputMode::Scroll, InputMode::Search,
+            InputMode::Session, InputMode::Tmux, InputMode::RenameTab,
+            InputMode::RenamePane, InputMode::EnterSearch, InputMode::Prompt,
+        ];
+        ModeInfo {
+            mode,
+            keybinds: all_modes.iter().map(|m| (*m, normal.clone())).collect(),
+            ..Default::default()
+        }
+    }
+
+    fn tab_info() -> TabInfo {
+        TabInfo {
+            selectable_tiled_panes_count: 3, // so focus/resize hints are shown
+            ..Default::default()
+        }
+    }
+
+    /// The core invariant: whatever the width, the line fits in it.
+    #[test]
+    fn line_never_exceeds_its_budget() {
+        for width in [20, 40, 60, 80, 100, 120, 160, 200, 300] {
+            let mi = mode_info(InputMode::Normal);
+            let line = one_line_ui(&mi, Some(&tab_info()), width, "", false, None, false);
+            assert!(
+                line.len <= width,
+                "width {width}: rendered {} columns, over budget",
+                line.len
+            );
+        }
+    }
+
+    /// Same invariant in a non-Normal mode, which takes the keybinds() path.
+    #[test]
+    fn line_never_exceeds_its_budget_in_pane_mode() {
+        for width in [20, 40, 60, 80, 100, 120, 160, 200] {
+            let mi = mode_info(InputMode::Pane);
+            let line = one_line_ui(&mi, Some(&tab_info()), width, "", false, None, false);
+            assert!(
+                line.len <= width,
+                "pane mode width {width}: rendered {} columns",
+                line.len
+            );
+        }
+    }
+
+    /// The regression this whole change is about: at 80 columns the bar used to
+    /// render only the mode strip, because the Alt row was all-or-nothing.
+    #[test]
+    fn secondary_row_survives_at_eighty_columns() {
+        let mi = mode_info(InputMode::Normal);
+        let line = one_line_ui(&mi, Some(&tab_info()), 80, "", false, None, false);
+        let text = unstyle(&line);
+        assert!(
+            text.contains("New") || text.contains("New Pane"),
+            "expected a New Pane hint at 80 cols, got: {text:?}"
+        );
+    }
+
+    /// Priority order: the pomodoro toggle must outrank Resize, so it is still
+    /// there when the tail gets shed.
+    #[test]
+    fn pomodoro_outranks_resize_when_shedding() {
+        let mi = mode_info(InputMode::Normal);
+        let line = one_line_ui(&mi, Some(&tab_info()), 80, "", false, None, false);
+        let text = unstyle(&line);
+        if !text.contains("Size") && !text.contains("Resize") {
+            assert!(
+                text.contains("Pomo"),
+                "Resize was shed but Pomodoro went with it: {text:?}"
+            );
+        }
+    }
+
+    /// A wide terminal must still get the original ribbon look (Density::Full),
+    /// i.e. full-length labels rather than the compact abbreviations.
+    #[test]
+    fn wide_terminal_keeps_full_labels() {
+        let mi = mode_info(InputMode::Normal);
+        let line = one_line_ui(&mi, Some(&tab_info()), 300, "", false, None, false);
+        let text = unstyle(&line);
+        assert!(
+            text.contains("New Pane"),
+            "expected full labels at 300 cols, got: {text:?}"
+        );
+    }
+
+    /// Degrading must never produce an empty bar, which is what the old cliffs did.
+    #[test]
+    fn bar_is_never_blank() {
+        for width in [30, 50, 70, 90] {
+            let mi = mode_info(InputMode::Normal);
+            let line = one_line_ui(&mi, Some(&tab_info()), width, "", false, None, false);
+            assert!(line.len > 0, "width {width}: bar rendered completely blank");
+        }
+    }
+
+    /// Not an assertion — prints the bar across widths so the degradation ladder
+    /// can be eyeballed. `cargo test preview -- --nocapture`
+    #[test]
+    fn preview() {
+        for width in [200, 160, 120, 100, 80, 60, 40] {
+            let mi = mode_info(InputMode::Normal);
+            let line = one_line_ui(&mi, Some(&tab_info()), width, "", false, None, false);
+            println!("{:>3} |{}| -> {} cols", width, unstyle(&line), line.len);
+        }
+    }
+
+    /// Zellij plugins do not emit plain SGR — they emit a private protocol where
+    /// the text is comma-separated decimal bytes:
+    ///   \x1bPztext;<params>$32,110,32,78,101,119\x1b\\   ->  " n New"
+    /// A naive SGR-stripping regex reads as gibberish, so decode properly.
+    fn unstyle(line_part: &LinePart) -> String {
+        // Zellij plugins emit a private protocol, not plain SGR. Text runs look
+        // like \x1bPztext;<params><bytes>\x1b\\ where <bytes> is comma-separated
+        // decimals. Two shapes exist: with colour ranges the payload is
+        // "<flags><ranges>$<bytes>", without them the "$" is omitted entirely and
+        // the payload is just "<flags><bytes>". Handle both, then strip any plain
+        // SGR (the padding cells use ansi_term directly).
+        let re = regex::Regex::new(r"\x1bPz[a-z]+;([^\x1b]*)\x1b\\").unwrap();
+        let src = &line_part.part;
+        let mut out = String::new();
+        let mut last = 0;
+        for cap in re.captures_iter(src) {
+            let m = cap.get(0).unwrap();
+            out.push_str(&src[last..m.start()]);
+            let payload = &cap[1];
+            let digits = match payload.split_once('$') {
+                Some((_, after)) => after,
+                None => payload.trim_start_matches(|c: char| c.is_ascii_alphabetic()),
+            };
+            let bytes: Vec<u8> = digits
+                .split(',')
+                .filter_map(|n| n.parse::<u8>().ok())
+                .collect();
+            out.push_str(&String::from_utf8_lossy(&bytes));
+            last = m.end();
+        }
+        out.push_str(&src[last..]);
+        let sgr = regex::Regex::new(r"\x1b\[[0-9;]*m").unwrap();
+        sgr.replace_all(&out, "").to_string()
+    }
+}
+
