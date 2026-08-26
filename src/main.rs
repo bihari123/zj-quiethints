@@ -206,17 +206,19 @@ impl ZellijPlugin for State {
             .get("classic")
             .map(|c| c == "true")
             .unwrap_or(false);
-        // zj-quiethints: start hidden by default; override with `start_hidden false`.
+        // zj-quiethints: hints are SHOWN by default. Set `start_hidden "true"` to
+        // start with them hidden; they can then be revealed with a `toggle_hints`
+        // pipe message bound to a key (see README).
         self.hidden = configuration
             .get("start_hidden")
             .map(|c| c == "true")
-            .unwrap_or(true);
-        // Reminder label shown while hidden. Defaults to "Alt+h"; set to "" to
-        // render a fully blank bar instead.
+            .unwrap_or(false);
+        // Reminder label shown only while hidden. Empty by default, so a hidden bar
+        // renders fully blank; set `hint_label` to name whatever key you bound.
         self.hint_label = configuration
             .get("hint_label")
             .cloned()
-            .unwrap_or_else(|| "click for keys".to_string());
+            .unwrap_or_else(String::new);
         // Loaded from a file (not a trusted built-in), so request the permission
         // needed to read mode/tab state for rendering. Granted once, then remembered.
         request_permission(&[PermissionType::ReadApplicationState]);
@@ -229,9 +231,6 @@ impl ZellijPlugin for State {
             EventType::InputReceived,
             EventType::SystemClipboardFailure,
             EventType::InitialKeybinds,
-            // zj-quiethints: needed so a click on the bar can toggle the hints
-            // without any keybinding (see the Mouse arm in `update`).
-            EventType::Mouse,
         ]);
     }
 
@@ -288,12 +287,6 @@ impl ZellijPlugin for State {
                 }
                 self.text_copy_destination = None;
                 self.display_system_clipboard_failure = false;
-            },
-            // zj-quiethints: a left-click anywhere on the bar toggles the hints.
-            // This makes the feature fully self-contained (no keybinding required).
-            Event::Mouse(Mouse::LeftClick(..)) => {
-                self.hidden = !self.hidden;
-                should_render = true;
             },
             _ => {},
         };
