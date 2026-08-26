@@ -894,12 +894,18 @@ fn secondary_keybinds(help: &ModeInfo, tab_info: Option<&TabInfo>, max_len: usiz
         .map(|t| t.are_floating_panes_visible)
         .unwrap_or(false);
 
+    // zj-quiethints: surface the zj-pomodoro toggle alongside the other
+    // Alt-prefixed shortcuts. Empty vec when there is no MessagePlugin bind (or
+    // more than one), in which case nothing is rendered for it.
+    let pomodoro_key_to_display = sole_keybind_pipe_key(binds);
+
     let common_modifiers = get_common_modifiers(
         [
             new_pane_key_to_display.clone(),
             move_focus_shortcuts.clone(),
             resize_shortcuts.clone(),
             toggle_floating_key_to_display.clone(),
+            pomodoro_key_to_display.clone(),
         ]
         .iter()
         .flatten()
@@ -938,6 +944,13 @@ fn secondary_keybinds(help: &ModeInfo, tab_info: Option<&TabInfo>, max_len: usiz
             are_floating_panes_visible,
             Some(0),
         ));
+        secondary_info.append(&add_shortcut(
+            help,
+            "Pomodoro",
+            &pomodoro_key_to_display,
+            false,
+            Some(0),
+        ));
     } else {
         let modifier_str = text_as_line_part_with_emphasis(
             format!(
@@ -967,6 +980,10 @@ fn secondary_keybinds(help: &ModeInfo, tab_info: Option<&TabInfo>, max_len: usiz
             .iter()
             .map(|k| k.strip_common_modifiers(&common_modifiers))
             .collect();
+        let pomodoro_key_to_display: Vec<KeyWithModifier> = pomodoro_key_to_display
+            .iter()
+            .map(|k| k.strip_common_modifiers(&common_modifiers))
+            .collect();
         secondary_info.append(&add_shortcut_with_inline_key(
             help,
             "New Pane",
@@ -992,6 +1009,12 @@ fn secondary_keybinds(help: &ModeInfo, tab_info: Option<&TabInfo>, max_len: usiz
             "Floating",
             toggle_floating_key_to_display,
             are_floating_panes_visible,
+        ));
+        secondary_info.append(&add_shortcut_with_inline_key(
+            help,
+            "Pomodoro",
+            pomodoro_key_to_display,
+            false,
         ));
     }
 
@@ -1571,6 +1594,35 @@ fn single_action_key(
     });
     if let Some(matching) = matching.take() {
         vec![matching]
+    } else {
+        vec![]
+    }
+}
+
+// zj-quiethints: find the key bound to a `MessagePlugin { … }` (Action::KeybindPipe).
+//
+// We CANNOT match on the pipe name: zellij does not round-trip KeybindPipe through
+// the plugin API. plugin_api/action.rs serialises it as `KeybindPipe { .. }` with
+// `optional_payload: None` (dropping every field) and deserialises it back with
+// `name: None`. So by the time a plugin sees the keybinds, every MessagePlugin bind
+// looks identical.
+//
+// Instead: match the variant, and only report a key when exactly ONE such bind
+// exists — then it is unambiguously the one we mean, and the key is read from the
+// real keymap so it still follows a rebind. With two or more we return nothing
+// rather than risk labelling the wrong key.
+fn sole_keybind_pipe_key(keymap: &[(KeyWithModifier, Vec<Action>)]) -> Vec<KeyWithModifier> {
+    let mut found: Vec<KeyWithModifier> = keymap
+        .iter()
+        .filter(|(_, acvec)| {
+            acvec
+                .iter()
+                .any(|a| matches!(a, Action::KeybindPipe { .. }))
+        })
+        .map(|(key, _)| key.clone())
+        .collect();
+    if found.len() == 1 {
+        vec![found.remove(0)]
     } else {
         vec![]
     }
